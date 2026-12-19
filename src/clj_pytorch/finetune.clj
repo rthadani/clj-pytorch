@@ -8,10 +8,13 @@
   is a vector of {:role \"user\" :content \"...\"}."
   (:require [clojure.walk           :as walk]
             [libpython-clj2.python  :refer [py. py.-] :as py]
+            [libpython-clj2.require :refer [require-python]]
             [clj-pytorch.context    :as ctx]
             [clj-pytorch.functional :as f]
             [clj-pytorch.nn         :as nn]
             [clj-pytorch.tensor     :as tensor]))
+
+(require-python '[builtins :as builtins])
 
 ;; Imported on first use, and not through require-python, which would walk
 ;; every lazy attribute of transformers.
@@ -32,11 +35,11 @@
   (let [bfloat16 (py/get-attr @torch "bfloat16")
         opts     (cond-> {:dtype bfloat16 :device_map device-map}
                    quantize? (assoc :quantization_config
-                                    (py/call-attr-kw @transformers "BitsAndBytesConfig" []
-                                                     {:load_in_4bit              true
-                                                      :bnb_4bit_quant_type       "nf4"
-                                                      :bnb_4bit_use_double_quant true
-                                                      :bnb_4bit_compute_dtype    bfloat16})))]
+                                    (py. @transformers BitsAndBytesConfig
+                                         :load_in_4bit true
+                                         :bnb_4bit_quant_type "nf4"
+                                         :bnb_4bit_use_double_quant true
+                                         :bnb_4bit_compute_dtype bfloat16)))]
     (py/call-attr-kw (py-class transformers "AutoModelForCausalLM")
                      "from_pretrained" [model-name] opts)))
 
@@ -45,21 +48,20 @@
   Gradient checkpointing trades speed for memory."
   [model & {:keys [rank alpha dropout target-modules gradient-checkpointing?]
             :or   {rank 16 dropout 0.05 target-modules "all-linear" gradient-checkpointing? true}}]
-  (let [model  (if (py/->jvm (py/call-attr-kw (py/import-module "builtins") "getattr"
-                                              [model "is_loaded_in_4bit" false] {}))
-                 (py/call-attr-kw @peft "prepare_model_for_kbit_training" [model]
-                                  {:use_gradient_checkpointing gradient-checkpointing?})
+  (let [model  (if (py/->jvm (builtins/getattr model "is_loaded_in_4bit" false))
+                 (py. @peft prepare_model_for_kbit_training model
+                      :use_gradient_checkpointing gradient-checkpointing?)
                  model)
         _      (when gradient-checkpointing?
                  (py. model gradient_checkpointing_enable)
                  (py. model enable_input_require_grads)
                  (py/set-attr! (py.- model config) "use_cache" false))
-        config (py/call-attr-kw @peft "LoraConfig" []
-                                {:r              rank
-                                 :lora_alpha     (or alpha (* 2 rank))
-                                 :lora_dropout   dropout
-                                 :target_modules target-modules
-                                 :task_type      "CAUSAL_LM"})]
+        config (py. @peft LoraConfig
+                    :r rank
+                    :lora_alpha (or alpha (* 2 rank))
+                    :lora_dropout dropout
+                    :target_modules target-modules
+                    :task_type "CAUSAL_LM")]
     (py. @peft get_peft_model model config)))
 
 (defn save-adapter! [model tokenizer path]
@@ -73,14 +75,14 @@
 
 (defn- render [tokenizer messages generation-prompt?]
   ;; keyword keys would reach the template unreadable
-  (py/->jvm (py/call-attr-kw tokenizer "apply_chat_template"
-                             [(py/->python (walk/stringify-keys (vec messages)))]
-                             {:tokenize false :add_generation_prompt generation-prompt?})))
+  (py/->jvm (py. tokenizer apply_chat_template
+                 (py/->python (walk/stringify-keys (vec messages)))
+                 :tokenize false
+                 :add_generation_prompt generation-prompt?)))
 
 (defn- token-ids [tokenizer text]
   ;; the chat template has already added the special tokens
-  (vec (py/->jvm (py/get-item (py/call-attr-kw tokenizer "__call__" [text]
-                                               {:add_special_tokens false})
+  (vec (py/->jvm (py/get-item (py. tokenizer __call__ text :add_special_tokens false)
                               "input_ids"))))
 
 (defn encode-example
@@ -135,19 +137,18 @@
   (when-not (py/->jvm (py.- tokenizer pad_token))
     (py/set-attr! tokenizer "pad_token" (py.- tokenizer eos_token)))
   (let [texts (mapv #(render tokenizer % true) prompts)
-        enc   (py/call-attr-kw tokenizer "__call__" [(py/->python texts)]
-                               {:return_tensors "pt" :padding true :add_special_tokens false})
+        enc   (py. tokenizer __call__ (py/->python texts)
+                   :return_tensors "pt" :padding true :add_special_tokens false)
         ids   (f/to-device (py/get-item enc "input_ids") (device-of model))
         mask  (f/to-device (py/get-item enc "attention_mask") (device-of model))
         width (second (f/shape ids))
         out   (ctx/no-grad
-               (py/call-attr-kw model "generate" []
-                                {:input_ids      ids
-                                 :attention_mask mask
-                                 :max_new_tokens max-new-tokens
-                                 :do_sample      false
-                                 :use_cache      true
-                                 :pad_token_id   (pad-token-id tokenizer)}))
+               (py. model generate
+                    :input_ids ids
+                    :attention_mask mask
+                    :max_new_tokens max-new-tokens
+                    :do_sample false
+                    :use_cache true
+                    :pad_token_id (pad-token-id tokenizer)))
         new-ids (f/narrow out 1 width (- (second (f/shape out)) width))]
-    (vec (py/->jvm (py/call-attr-kw tokenizer "batch_decode" [new-ids]
-                                    {:skip_special_tokens true})))))
+    (vec (py/->jvm (py. tokenizer batch_decode new-ids :skip_special_tokens true)))))
