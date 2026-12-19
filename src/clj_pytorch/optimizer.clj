@@ -6,11 +6,12 @@
     (zero-grad! opt)
     (backward! loss)
     (step! opt)"
-  (:require [libpython-clj2.python :refer [py.]]
+  (:require [libpython-clj2.python :refer [py. py.-] :as py]
             [libpython-clj2.require :refer [require-python]]
             [clj-pytorch.nn :as nn]))
 
 (require-python '[torch.optim :as optim]
+                '[torch.nn.utils :as nn-utils]
                 '[torch.optim.lr_scheduler :as lr-scheduler])
 
 (defprotocol Optimizer
@@ -26,6 +27,11 @@
   "Call loss.backward(). Optionally pass retain-graph=true."
   [loss & {:keys [retain-graph] :or {retain-graph false}}]
   (py. loss backward :retain_graph retain-graph))
+
+(defn clip-grad-norm!
+  "Scale the gradients of model in place so their total norm is at most max-norm."
+  [model max-norm]
+  (nn-utils/clip_grad_norm_ (nn/parameters model) max-norm))
 
 ;; Optimiser constructors
 (defn adam
@@ -59,7 +65,8 @@
                   :lr lr :alpha alpha :eps eps
                   :weight_decay wd :momentum momentum)))
 
-;; LR Schedulers - Call (step-scheduler! s) after each epoch
+;; LR Schedulers - Call (step-scheduler! s) after each epoch, or after each
+;; optimizer step for warmup-cosine-lr
 (defn step-lr
   "StepLR — decay lr by gamma every step-size epochs."
   [optimizer & {:keys [step-size gamma] :or {step-size 10 gamma 0.1}}]
@@ -68,6 +75,21 @@
 (defn cosine-annealing-lr
   [optimizer t-max & {:keys [eta-min] :or {eta-min 0}}]
   (lr-scheduler/CosineAnnealingLR (:opt optimizer) :T_max t-max :eta_min eta-min))
+
+(defn warmup-cosine-lr
+  "Linear warmup over warmup-steps, then cosine decay to zero at total-steps."
+  [optimizer warmup-steps total-steps]
+  (lr-scheduler/LambdaLR
+   (:opt optimizer)
+   (fn [step]
+     (if (< step warmup-steps)
+       (/ (double step) warmup-steps)
+       (let [progress (/ (double (- step warmup-steps))
+                         (max 1 (- total-steps warmup-steps)))]
+         (* 0.5 (+ 1.0 (Math/cos (* Math/PI (min 1.0 progress))))))))))
+
+(defn current-lr [optimizer]
+  (py/->jvm (py/get-item (py/get-item (py.- (:opt optimizer) param_groups) 0) "lr")))
 
 (defn step-scheduler!
   "Step a lr scheduler forward one epoch."
