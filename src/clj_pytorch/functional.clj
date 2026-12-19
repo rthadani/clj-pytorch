@@ -11,6 +11,7 @@
             [libpython-clj2.require :refer [require-python]]))
 
 (require-python '[torch :as torch]
+                '[torch.nn.init :as init]
                 '[torch.nn.functional :as F]
                 '[builtins :as builtins])
 
@@ -72,6 +73,11 @@
   [tensor dim start length]
   (torch/narrow tensor dim start length))
 
+(defn index
+  "t[idx] for an integer tensor idx. The result has the shape of idx followed by the remaining dims of t."
+  [t idx]
+  (py/get-item t idx))
+
 (defn index-select
   "torch.index_select(input, dim, index)"
   [input dim index]
@@ -109,6 +115,11 @@
   "Split t into chunks equal-sized pieces along dim. Returns a Clojure seq of tensors."
   [t chunks & {:keys [dim] :or {dim 0}}]
   (torch/chunk t chunks :dim dim))
+
+(defn unbind
+  "Remove dim and return the slices along it as a Clojure vector of tensors."
+  [t & {:keys [dim] :or {dim 0}}]
+  (vec (torch/unbind t :dim dim)))
 
 ;; Tensor metadata
 (defn size
@@ -221,6 +232,17 @@
   [n]
   (torch/eye n))
 
+(defn kaiming-normal!
+  "torch.nn.init.kaiming_normal_(t, a=0, mode='fan_in', nonlinearity='leaky_relu', generator=nil).
+  Fills t in place from a normal distribution with std gain / sqrt(fan) and returns t.
+  Fans follow PyTorch's convention for a (fan-out, fan-in) weight, so mode \"fan_in\"
+  uses the second dimension. A tensor with fewer than two dimensions throws."
+  [t & {:keys [a mode nonlinearity generator]
+        :or   {a 0 mode "fan_in" nonlinearity "leaky_relu"}}]
+  (if generator
+    (init/kaiming_normal_ t :a a :mode mode :nonlinearity nonlinearity :generator generator)
+    (init/kaiming_normal_ t :a a :mode mode :nonlinearity nonlinearity)))
+
 (defn tril
   "torch.tril(t, diagonal=0) — lower triangular part of a matrix."
   [t & {:keys [diagonal] :or {diagonal 0}}]
@@ -267,6 +289,24 @@
 (defn min
   ([t]        (py. t min))
   ([t dim]    (py. t min dim)))
+
+(defn std
+  "Unbiased standard deviation, like t.std(dim, keepdim=...)."
+  ([t]        (py. t std))
+  ([t dim kd] (py. t std dim :keepdim kd)))
+
+(defn variance
+  "Unbiased variance, like t.var(dim, keepdim=...). Named variance because var is a special form."
+  ([t]        (py. t var))
+  ([t dim kd] (py. t var dim :keepdim kd)))
+
+(defn histogram
+  "torch.histogram(t, bins=100, density=false). Returns {:hist ... :bin-edges ...}.
+  The input must not require grad, so detach it first."
+  [t & {:keys [bins density] :or {bins 100 density false}}]
+  (let [result (torch/histogram t :bins bins :density density)]
+    {:hist      (py.- result hist)
+     :bin-edges (py.- result bin_edges)}))
 
 (defn norm
   ([t]         (py. t norm))
@@ -411,6 +451,21 @@
   "In-place division: t.div_(other). Mutates t, returns t."
   [t other]
   (py. t div_ other))
+
+(defn add!
+  "In-place addition: t.add_(other). Mutates t, returns t."
+  [t other]
+  (py. t add_ other))
+
+(defn grad
+  "The accumulated gradient of t, or nil if backward has not populated it."
+  [t]
+  (py.- t grad))
+
+(defn one-hot
+  "F.one_hot(t, num-classes). t must be int64 and so is the result."
+  [t num-classes]
+  (F/one_hot t num-classes))
 
 (defn gather
   "torch.gather(input, dim, index)"

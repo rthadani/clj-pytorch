@@ -1,7 +1,7 @@
 (ns clj-pytorch.functional-test
   (:require [clojure.test :refer :all]
             [clojure.string :as str]
-            [libpython-clj2.python :refer [py.-]]
+            [libpython-clj2.python :refer [py.-] :as py]
             [clj-pytorch.functional :as f]
             [clj-pytorch.tensor     :as tensor]))
 
@@ -57,6 +57,36 @@
     (is (= [1.0 2.0] (clj (f/tensor [1.0 2.0]))))))
 
 
+(deftest kaiming-normal-init
+  (let [std (fn [t] (f/item (py/call-attr t "std")))]
+    (testing "defaults to fan_in with leaky_relu gain, in place"
+      (let [w   (f/zeros [1000 100])
+            out (f/kaiming-normal! w)]
+        (is (true? (py/->jvm (f/allclose w out))))
+        (is (= [1000 100] (f/shape w)))
+        (is (< 0.13 (std w) 0.15))))
+    (testing "fan_out mode uses the first dimension"
+      (is (< 0.04 (std (f/kaiming-normal! (f/zeros [1000 100]) :mode "fan_out")) 0.05)))
+    (testing "tanh nonlinearity uses gain 5/3"
+      (is (< 0.155 (std (f/kaiming-normal! (f/zeros [1000 100]) :nonlinearity "tanh")) 0.18)))
+    (testing "works on a tensor that requires grad"
+      (let [w (tensor/requires-grad! (f/zeros [10 10]) true)]
+        (is (some? (f/kaiming-normal! w)))))))
+
+(deftest statistics-ops
+  (let [data (tensor/->tensor [[1.0 2.0] [3.0 6.0]])]
+    (testing "std is unbiased and keeps dims"
+      (is (= [1 2] (f/shape (f/std data 0 true))))
+      (is (every? true? (map #(< (Math/abs (- %1 %2)) 1e-5)
+                             [1.41421356 2.82842712]
+                             (first (tensor/->clj (f/std data 0 true)))))))
+    (testing "variance is unbiased"
+      (is (= [2.0 8.0] (mapv double (first (tensor/->clj (f/variance data 0 true))))))))
+  (testing "histogram counts and edges"
+    (let [{:keys [hist bin-edges]} (f/histogram (tensor/->tensor [0.0 1.0 1.0 2.0]) :bins 2)]
+      (is (= [1.0 3.0] (mapv double (tensor/->clj hist))))
+      (is (= 3 (count (tensor/->clj bin-edges)))))))
+
 (deftest metadata-ops
   (let [t2d (tensor/->tensor [[1.0 2.0 3.0] [4.0 5.0 6.0]])]
     (testing "shape" (is (= [2 3] (f/shape t2d))))
@@ -84,6 +114,29 @@
       (let [parts (f/chunk (t 1.0 2.0 3.0 4.0 5.0 6.0) 3)]
         (is (= 3 (count parts)))
         (is (every? #(= [2] (f/shape %)) parts))))
+    (testing "index with a multi-dim integer tensor"
+      (let [data (tensor/->tensor [[1.0 2.0] [3.0 4.0] [5.0 6.0]])
+            idx  (tensor/->tensor [[0 2] [1 1]])
+            out  (f/index data idx)]
+        (is (= [2 2 2] (f/shape out)))
+        (is (= [5.0 6.0] (clj (f/select (f/select out 0 0) 0 1))))))
+    (testing "add! mutates in place"
+      (let [data (tensor/->tensor [1.0 2.0])]
+        (f/add! data (tensor/->tensor [10.0 20.0]))
+        (is (= [11.0 22.0] (clj data)))))
+    (testing "grad is nil before backward and populated after"
+      (let [w (tensor/requires-grad! (tensor/->tensor [1.0 2.0]) true)]
+        (is (nil? (f/grad w)))
+        (py/call-attr (f/sum (f/mul w 3.0)) "backward")
+        (is (= [3.0 3.0] (clj (f/grad w))))))
+    (testing "unbind splits along a dim and drops it"
+      (let [data  (tensor/->tensor [[1.0 2.0 3.0] [4.0 5.0 6.0]])
+            rows  (f/unbind data)
+            cols  (f/unbind data :dim 1)]
+        (is (= 2 (count rows)))
+        (is (= [1.0 2.0 3.0] (clj (first rows))))
+        (is (= 3 (count cols)))
+        (is (= [1.0 4.0] (clj (first cols))))))
     (testing "narrow slices along a dim"
       (let [data (tensor/->tensor [1.0 2.0 3.0 4.0 5.0])]
         (is (= [1.0 2.0 3.0] (clj (f/narrow data 0 0 3))))
@@ -323,6 +376,13 @@
       (is (= [9.0 5.0 4.0] (clj (:values result)))))
     (testing "topk indices point to correct positions"
       (is (= [5 4 2] (clj (:indices result)))))))
+
+(deftest one-hot-encoding
+  (testing "one-hot appends a class dimension"
+    (is (= [2 3] (f/shape (f/one-hot (tensor/->tensor [0 2]) 3)))))
+  (testing "one-hot sets only the class index"
+    (let [m (f/one-hot (tensor/->tensor [0 2]) 3)]
+      (is (= [1 0 0 0 0 1] (clj (f/flatten m 0)))))))
 
 (deftest loss-and-attention
   (testing "cross-entropy-f scalar output"
