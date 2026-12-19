@@ -80,6 +80,11 @@
   [module & args]
   (apply py/call-attr (->py module) "__call__" args))
 
+(defn call-kw
+  "Call a module with keyword arguments, given as a map."
+  [module kwargs]
+  (py/call-attr-kw (->py module) "__call__" [] kwargs))
+
 (defn get-layer
   "Get a registered submodule / attribute from self by keyword."
   [self kw]

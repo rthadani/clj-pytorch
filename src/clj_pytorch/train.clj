@@ -4,11 +4,14 @@
   train-step  — single forward + backward + step
   eval-step   — single forward without grad
   train-epoch — one full pass over batches
-  fit         — full training loop returning per-epoch metrics"
-  (:require [clj-pytorch.nn      :as nn]
+  fit         — full training loop returning per-epoch metrics
+  fit-steps   — step based loop with gradient accumulation and clipping"
+  (:require [libpython-clj2.python :as py]
+            [clj-pytorch.nn      :as nn]
             [clj-pytorch.optimizer :as optim]
             [clj-pytorch.tensor    :as tensor]
-            [clj-pytorch.context   :as ctx]))
+            [clj-pytorch.context   :as ctx]
+            [clj-pytorch.functional :as f]))
 
 ;; Single step
 (defn train-step
@@ -90,3 +93,70 @@
        (when on-epoch
          (on-epoch epoch metrics))
        metrics))))
+
+;; Step loop, for models that take a map batch and compute their own loss
+
+(defn- accumulated-step
+  "One optimizer step over a group of micro-batches. Returns the mean loss."
+  [model optimizer loss-fn group max-grad-norm]
+  (optim/zero-grad! optimizer)
+  (let [n     (count group)
+        total (reduce (fn [total batch]
+                        ;; frees the graph now instead of at the next JVM GC
+                        (+ total (py/with-gil-stack-rc-context
+                                   (let [loss (loss-fn model batch)]
+                                     (optim/backward! (f/div loss n))
+                                     (tensor/item loss)))))
+                      0.0
+                      group)]
+    (when max-grad-norm
+      (optim/clip-grad-norm! model max-grad-norm))
+    (optim/step! optimizer)
+    (/ total n)))
+
+(defn eval-loss
+  "Mean of (loss-fn model batch) over batches, in eval mode without grad."
+  [model loss-fn batches]
+  (nn/eval! model)
+  (mean (mapv (fn [batch]
+                (py/with-gil-stack-rc-context
+                  (ctx/no-grad (tensor/item (loss-fn model batch)))))
+              batches)))
+
+(defn fit-steps
+  "Training loop counted in optimizer steps.
+
+   Config map keys:
+     :model              — nn.Module instance
+     :optimizer          — TorchOptimizer
+     :loss-fn            — (fn [model batch]) returning a scalar loss tensor
+     :epochs             — number of epochs
+     :train-batches      — 0-arity fn returning a seq of batches each epoch
+     :accumulation-steps — (optional) batches per optimizer step, default 1
+     :max-grad-norm      — (optional) clip gradients to this norm
+     :scheduler          — (optional) lr scheduler, stepped after each optimizer step
+     :val-batches        — (optional) 0-arity fn returning a seq of batches
+     :eval-steps         — (optional) evaluate every this many steps
+     :on-step            — (optional) callback (fn [metrics])
+
+   Returns a vector of per-step metric maps:
+     {:step N :epoch N :train-loss F :val-loss F}
+   :val-loss is present only on evaluation steps."
+  [{:keys [model optimizer loss-fn epochs train-batches accumulation-steps
+           max-grad-norm scheduler val-batches eval-steps on-step]
+    :or   {accumulation-steps 1}}]
+  (let [history (volatile! [])]
+    (doseq [epoch (range epochs)
+            group (partition-all accumulation-steps (train-batches))]
+      (nn/train! model)
+      (let [loss    (accumulated-step model optimizer loss-fn group max-grad-norm)
+            _       (when scheduler
+                      (optim/step-scheduler! scheduler))
+            step    (inc (count @history))
+            metrics (cond-> {:step step :epoch epoch :train-loss loss}
+                      (and val-batches eval-steps (zero? (mod step eval-steps)))
+                      (assoc :val-loss (eval-loss model loss-fn (val-batches))))]
+        (vswap! history conj metrics)
+        (when on-step
+          (on-step metrics))))
+    @history))

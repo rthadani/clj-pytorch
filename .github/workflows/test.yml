@@ -24,7 +24,7 @@ jobs:
 
       - name: Install Python dependencies
         shell: bash -el {0}
-        run: pip install torch torchaudio torchvision torchinfo --extra-index-url https://download.pytorch.org/whl/cpu
+        run: pip install torch torchaudio torchvision torchinfo numpy transformers peft accelerate --extra-index-url https://download.pytorch.org/whl/cpu
 
       - uses: actions/setup-java@v4
         with:
